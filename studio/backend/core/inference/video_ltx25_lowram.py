@@ -62,7 +62,6 @@ def lowram_ineligible(fam: Any, target: Any, *, model_kind: str) -> Optional[str
 
 
 def _te_embed_stays_mapped() -> bool:
-    """Whether the bf16 input embedding stays mapped: Linux, gather on, and tied lm_head truncated away."""
     import sys
 
     from .diffusion_te_embed_host import enabled
@@ -78,6 +77,22 @@ def _int8_dit_gb(fam: Any) -> float:
     return _FALLBACK_INT8_DIT_GB
 
 
+def te_mapped_and_anon_gb(
+    text_encoder_quant: Optional[str], base: Optional[str], *, bf16_gb: float
+) -> tuple[float, float]:
+    from .video_ltx25 import LTX25_TE_BF16_GB, LTX25_TE_INT8_GB, ltx25_te_host_gb
+
+    te_gb = ltx25_te_host_gb(text_encoder_quant, base, bf16_gb = bf16_gb, scale = 2.0)
+    if te_gb >= bf16_gb * 2.0:
+        return 0.0, te_gb
+    dense = max(0.0, 2.0 * LTX25_TE_INT8_GB - LTX25_TE_BF16_GB)
+    anon = dense * 2.0
+    if _te_embed_stays_mapped():
+        # The bf16 input embedding stays file-mapped, so its float32 copy is not counted.
+        anon = max(0.0, anon - 2.0 * _TE_EMBED_BF16_GB)
+    return LTX25_TE_INT8_GB - dense, anon
+
+
 def lowram_need_gb(
     fam: Any,
     text_encoder_quant: Optional[str],
@@ -90,19 +105,9 @@ def lowram_need_gb(
     sizes = tuple(float(x) for x in (getattr(fam, "bf16_components_gb", None) or ()))
     if len(sizes) != 3:
         return None
-    from .video_ltx25 import LTX25_TE_BF16_GB, LTX25_TE_INT8_GB, ltx25_te_host_gb
-
-    te_gb = ltx25_te_host_gb(
-        text_encoder_quant, base or getattr(fam, "base_repo", None), bf16_gb = sizes[1], scale = 2.0
+    te_mapped, te_anon = te_mapped_and_anon_gb(
+        text_encoder_quant, base or getattr(fam, "base_repo", None), bf16_gb = sizes[1]
     )
-    if te_gb < sizes[1] * 2.0:
-        dense = max(0.0, 2.0 * LTX25_TE_INT8_GB - LTX25_TE_BF16_GB)
-        te_mapped, te_anon = LTX25_TE_INT8_GB - dense, dense * 2.0
-        if _te_embed_stays_mapped():
-            # The bf16 input embedding stays file-mapped, so its float32 copy is not counted.
-            te_anon = max(0.0, te_anon - 2.0 * _TE_EMBED_BF16_GB)
-    else:
-        te_mapped, te_anon = 0.0, te_gb
     anon = _WIDENED_COMPANIONS_GB * 2.0 + te_anon + _RUNTIME_GB
     dit = dit_gb if dit_gb is not None else (_int8_dit_gb(fam) if hosted_dit else sizes[0])
     return anon + max(dit, te_mapped + _CONNECTORS_GB)
@@ -253,7 +258,6 @@ _WIDEN_SLICE_BYTES = 64 << 20
 
 
 def _widened_on(card: Any, data: Any, dtype: Any) -> Any:
-    """Widens in slices: never whole on the card in both widths."""
     import torch
 
     if data.ndim < 2:
@@ -271,7 +275,7 @@ def _storage_cast_hook_class():
         card = None
 
         def initialize_hook(self, module: Any) -> Any:
-            return module  # already at its storage dtype; no copy
+            return module
 
         def deinitalize_hook(self, module: Any) -> Any:  # diffusers' spelling
             return module
@@ -460,7 +464,7 @@ def keep_connectors_bf16_(pipe: Any) -> int:
 
 
 def widen_from_host_(pipe: Any, *, unpinned_only: bool = False) -> int:
-    """After placement, offloaded bf16 connectors stay in RAM and widen on card; unpinned_only skips pinned ones."""
+    """Call after placement: offloaded bf16 connectors stay in RAM, widen on card; unpinned_only skips pinned."""
     import torch
 
     from .diffusion_memory import _BG_PIN_ATTR, _offload_groups

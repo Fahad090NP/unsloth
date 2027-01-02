@@ -5,6 +5,7 @@
 
 import hashlib
 import os
+import sys
 
 import torch
 import triton
@@ -36,7 +37,7 @@ _INT32 = 1 << 31
 
 
 def _launcher_known():
-    # The ROCm launchers of Triton 3.6 and newer take the arguments used here.
+    # ROCm launchers of Triton 3.6+ take the arguments used here.
     try:
         return tuple(int(part) for part in triton.__version__.split(".")[:2]) >= (3, 6)
     except Exception:
@@ -49,13 +50,13 @@ _ENABLED = (
     and os.environ.get("UNSLOTH_TRITON_FAST_LAUNCH", "1") != "0"
 )
 _CACHE = {}
-# The kernel is kept alive here because _CACHE keys hold its id.
+# Keeps kernels alive: _CACHE keys hold their id.
 _KERNELS = {}
 _knobs = getattr(triton, "knobs", None)
 
 
 def _active(hook):
-    # Triton 3.5+ always installs a HookChain, empty unless something registered a hook.
+    # Triton 3.5+ always installs a HookChain, empty if no hook is registered.
     return hook is not None and getattr(hook, "calls", True) != []
 
 
@@ -102,29 +103,50 @@ def _number_key(arg):
     return (arg == 1, arg & 15, arg < (1 << 31)) if type(arg) is int else type(arg)
 
 
-def launch(kernel, grid, args, n_tensors, constexprs, device_index, **options):
-    """device_index must be the current device; returns the entry relaunch() takes, or None (always on ROCm)."""
+_MAX_ENTRIES = 8192  # with the short keys, one per row length
+
+
+def launch(
+    kernel,
+    grid,
+    args,
+    n_tensors,
+    constexprs,
+    device_index,
+    same = None,
+    **options,
+):
+    """device_index must be current; returns the entry relaunch() takes, or None (always on ROCm).
+    `same`, if given, must determine constexprs, options and args[n_tensors:]."""
     global _ENABLED
     if _ENABLED and not _hooks_set():
-        known = _KERNELS.get(id(kernel))
-        if known is None:
-            baked = [i for i in getattr(kernel, "constexprs", ()) if i < len(args)]
-            known = _KERNELS[id(kernel)] = (kernel, baked)
-        key = (
-            id(kernel),
-            device_index,
-            tuple(constexprs.values()),
-            tuple(options.values()),
-            tuple([args[i] for i in known[1]]),
-            tuple(map(_tensor_key, args[:n_tensors])),
-            tuple(
-                [
-                    _tensor_key(arg) if isinstance(arg, torch.Tensor) else _number_key(arg)
-                    for arg in args[n_tensors:]
-                ]
-            ),
-        )
-        entry = _CACHE.get(key)
+        tensors = tuple(map(_tensor_key, args[:n_tensors]))
+        short = None if same is None else (id(kernel), device_index, same, tensors)
+        entry = None if short is None else _CACHE.get(short)
+        if entry is None:
+            known = _KERNELS.get(id(kernel))
+            if known is None:
+                baked = [i for i in getattr(kernel, "constexprs", ()) if i < len(args)]
+                known = _KERNELS[id(kernel)] = (kernel, baked)
+            key = (
+                id(kernel),
+                device_index,
+                tuple(constexprs.values()),
+                tuple(options.values()),
+                tuple([args[i] for i in known[1]]),
+                tensors,
+                tuple(
+                    [
+                        _tensor_key(arg) if isinstance(arg, torch.Tensor) else _number_key(arg)
+                        for arg in args[n_tensors:]
+                    ]
+                ),
+            )
+            entry = _CACHE.get(key)
+            if entry is not None and short is not None:
+                if len(_CACHE) >= _MAX_ENTRIES:
+                    _CACHE.clear()
+                _CACHE[short] = entry
         if entry is not None:
             compiled, tail = entry
             try:
@@ -143,19 +165,33 @@ def launch(kernel, grid, args, n_tensors, constexprs, device_index, **options):
                 )
                 return None if _HIP else entry
             except Exception:
-                # The launcher of this Triton build takes different arguments than we pass.
                 _ENABLED = False
                 _CACHE.clear()
         compiled = kernel[grid](*args, **constexprs, **options)
         if _ENABLED and hasattr(compiled, "packed_metadata"):
             names = kernel.arg_names[len(args) :]
             if len(names) == len(constexprs):
-                compiled.run  # loads the module now, so the fast path never does
+                compiled.run  # loads the module now, not in the fast path
                 entry = _CACHE[key] = (compiled, tuple(constexprs[name] for name in names))
                 return None if _HIP else entry
         return None
     kernel[grid](*args, **constexprs, **options)
     return None
+
+
+def _zoo_torch_config():
+    """Avoids importing unsloth_zoo: that patches transformers and takes seconds."""
+    import importlib.util
+
+    if "unsloth_zoo" in sys.modules:
+        return importlib.import_module("unsloth_zoo.torch_config")
+    folder = os.path.dirname(importlib.util.find_spec("unsloth_zoo").origin)
+    spec = importlib.util.spec_from_file_location(
+        "_unsloth_zoo_torch_config", os.path.join(folder, "torch_config.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def launch_eager(kernel, grid, args, n_tensors, constexprs, device, **options):
@@ -168,7 +204,7 @@ def launch_eager(kernel, grid, args, n_tensors, constexprs, device, **options):
 
 
 try:
-    from unsloth_zoo.torch_config import set_torch_config
+    set_torch_config = _zoo_torch_config().set_torch_config
 except Exception:
 
     def set_torch_config(
@@ -218,6 +254,6 @@ def tag_compile_cache(path):
     tags = [t for t in config.cache_key_tag.split(",") if t]
     new_tags = [t for t in (_WORKER_TAG, _version_tag(), tag) if t and t not in tags]
     if new_tags:
-        # Set on every thread: a reentrant checkpoint recompiles its grad graph on autograd's device thread.
+        # Every thread: a reentrant checkpoint recompiles on autograd's device thread.
         set_torch_config(config, "cache_key_tag", ",".join(tags + new_tags))
     sync_compile_cache_tag_to_workers()

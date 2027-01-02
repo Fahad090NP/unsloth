@@ -24,12 +24,13 @@ class _Tracker:
         # Held across the idle check AND the unload, so a request cannot start in between.
         self.gate = threading.Lock()
         self._inflight = 0
-        # Requests blocked on the gate, not yet in _inflight.
         self._pending = 0
         self._last_active = time.monotonic()
         self.seen: Any = None
         self.was_busy = False
         self.completed: Any = None
+        # Work ran since the pool was last emptied.
+        self.pool_used = False
 
     def note_pending(self) -> None:
         with self._lock:
@@ -43,6 +44,7 @@ class _Tracker:
         with self._lock:
             self._pending = max(0, self._pending - 1)
             self._inflight += 1
+            self.pool_used = True
 
     def note_end(self, *, counted: bool = True) -> None:
         with self._lock:
@@ -78,9 +80,8 @@ def _origin_key(
     variant: Optional[str],
     partition: Optional[str] = None,
 ) -> tuple[str, str, str]:
-    """A user Q4 and an API Q8 from one repo share a path, so the variant is in the key."""
+    """The variant is in the key: a user Q4 and an API Q8 from one repo share a path."""
     text = str(target or "").strip()
-    # A repo id folds case; a path does not.
     key = os.path.normcase(text) if os.path.isabs(text) else text.lower()
     return (key, str(variant or "").strip().lower(), str(partition or "").strip().lower())
 
@@ -108,7 +109,6 @@ def loaded_by_user_action(
     variant: Optional[str] = None,
     partition: Optional[str] = None,
 ) -> bool:
-    """Unrecognised records read as user-loaded, sparing the model."""
     with _LOAD_ORIGINS_GUARD:
         entry = _LOAD_ORIGINS.get(owner)
     if entry is None:
@@ -134,10 +134,13 @@ def other_request_count(
 _TRACKED_PATHS = {
     "/api/inference/images/generate": DIFFUSION,
     "/api/inference/images/load": DIFFUSION,
+    "/api/inference/images/peer-models/load": DIFFUSION,
     "/api/inference/video/generate": VIDEO,
     "/api/inference/video/load": VIDEO,
     "/api/inference/images/generations": DIFFUSION,
     "/v1/images/generations": DIFFUSION,
+    "/api/inference/images/edits": DIFFUSION,
+    "/v1/images/edits": DIFFUSION,
     "/api/inference/videos": VIDEO,
     "/v1/videos": VIDEO,
 }
@@ -156,7 +159,7 @@ async def admission_gate(owner: str):
 
 @contextlib.asynccontextmanager
 async def _gate(tracker: _Tracker):
-    # Polled non-blocking acquire keeps the loop free and cancellation-safe.
+    # Polling keeps the loop free and cancellation-safe.
     while not tracker.gate.acquire(blocking = False):
         await asyncio.sleep(0.02)
     try:
@@ -184,7 +187,7 @@ def end_request(owner: str, *, counted: bool = True) -> None:
 
 
 def _diffusion_engine() -> Any:
-    # Skip when neither module is imported, to avoid importing torch.
+    # Avoids importing torch.
     if (
         "core.inference.diffusion" not in sys.modules
         and "core.inference.sd_cpp_backend" not in sys.modules
@@ -196,7 +199,7 @@ def _diffusion_engine() -> Any:
         get_active_diffusion_engine,
     )
 
-    # The router itself imports sd_cpp_backend, so ask for the selected engine's own module.
+    # The router imports sd_cpp_backend, so check the selected engine's module.
     if active_engine_name() == ENGINE_DIFFUSERS and "core.inference.diffusion" not in sys.modules:
         return None
     return get_active_diffusion_engine()
@@ -318,13 +321,76 @@ def _user_pinned(
     return get_auto_unload_api_only() and loaded_by_user_action(owner, resident, variant, partition)
 
 
+POOL_QUIET_S = 60.0
+
+
+def _empty_idle_mps_pool(emptied: bool = False) -> bool:
+    """PyTorch keeps what the largest picture needed. On a Mac that is memory of every program.
+
+    ``emptied``: the low-memory step has just emptied the pool."""
+    torch = sys.modules.get("torch")
+    trackers = list(_TRACKERS.values())
+    if sys.platform != "darwin" or torch is None or not any(t.pool_used for t in trackers):
+        return False
+    from core.inference import diffusion_gc_settle
+
+    segment = sys.modules.get("core.inference.diffusion_segment")
+    segmenter = getattr(segment, "_segmenter", None)
+    # The mask finder shares the pool: emptying waits for the GPU, which can abort a copy running beside it.
+    locks = [t.gate for t in trackers] + ([segmenter._run_lock] if segmenter is not None else [])
+    held: list = []
+
+    def _take(wanted: list) -> bool:
+        for lock in wanted:
+            if not lock.acquire(blocking = False):
+                return False
+            held.append(lock)
+        return True
+
+    try:
+        if not _take(locks):
+            return False
+        if diffusion_gc_settle._busy():
+            # A clip renders after its request has ended.
+            for tracker in trackers:
+                tracker.note_activity()
+            return False
+        if not all(t.is_idle(POOL_QUIET_S) for t in trackers):
+            return False
+        # After _busy(), which reads these locks. A cache write copies under them long after the request.
+        if not _take(diffusion_gc_settle.render_locks()):
+            return False
+        for tracker in trackers:
+            tracker.pool_used = False
+        if emptied or not torch.backends.mps.is_available():
+            return False
+        from core.inference.diffusion_vae_oom import _empty_cache
+
+        before, began = torch.mps.driver_allocated_memory(), time.perf_counter()
+        _empty_cache(torch.device("mps"))
+        logger.info(
+            "Idle: gave back %.1f GiB that PyTorch kept (%.0f ms)",
+            (before - torch.mps.driver_allocated_memory()) / 1024**3,
+            (time.perf_counter() - began) * 1000,
+        )
+        return True
+    finally:
+        for lock in held:
+            lock.release()
+
+
 async def idle_unload_step() -> None:
+    freed = 0
     dense = sys.modules.get("core.inference.diffusion_gguf_dense_cache")
     if dense is not None:
         try:
-            await asyncio.to_thread(dense.release_if_tight, "free memory is low")
+            freed = await asyncio.to_thread(dense.release_if_tight, "free memory is low")
         except Exception as exc:  # noqa: BLE001
             logger.debug("video dense weight release failed: %s", exc)
+    try:
+        await asyncio.to_thread(_empty_idle_mps_pool, bool(freed))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("idle MPS pool release failed: %s", exc)
     ttl = await asyncio.to_thread(_effective_ttl)
     if ttl <= 0:
         return

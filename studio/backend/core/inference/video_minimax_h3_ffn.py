@@ -13,7 +13,7 @@ from .diffusion_compiling import is_compiling as _thread_compiling
 FUSED_SWIGLU_ENV = "UNSLOTH_H3_FUSED_SWIGLU"
 _MARK = "_unsloth_h3_fused_swiglu"
 _FIRST_CALL_KEY = "h3_fused_swiglu"
-# Engagement count of eager calls only: a traced forward counts nothing.
+# Counts eager calls only, not traced forwards.
 _CALLS = [0]
 # Traced gates compare classes, never functions.
 _CLS: dict = {}
@@ -63,7 +63,7 @@ def _ready(ff: Any) -> bool:
         if gemm._hooked(drop):
             return False
     down = gemm.lora_base(net[2], off = True)
-    rec = None if down is None else gemm._swapped_rec(down)
+    rec = None if down is None else gemm.joined_rec(down)
     return rec is not None and bool(rec[2]) and rec[1] == 256
 
 

@@ -311,9 +311,9 @@ def _build_sh(
         str(bindir / "git"),
         'if [ "$1" = "ls-remote" ]; then\n'
         '  case "$2" in\n'
-        f'    *unsloth-zoo*) echo -e "{_SHA_Z}\\tHEAD" ;;\n'
+        f'    *unsloth-zoo*) echo -e "{_SHA_Z}\\t$3" ;;\n'
         '    *notebooks*) echo "ls-remote notebooks should not run for --rocm" >&2; exit 3 ;;\n'
-        f'    *) echo -e "{_SHA_U}\\tHEAD" ;;\n'
+        f'    *) echo -e "{_SHA_U}\\t$3" ;;\n'
         "  esac\n  exit 0\nfi\nexit 0\n",
     )
     _stub(str(bindir / "curl"), 'echo "curl should not run for --rocm" >&2; exit 1\n')
@@ -401,7 +401,7 @@ class TestBuildShRocm:
         assert "ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2" in body
         assert "FROM rocm/dev-ubuntu-24.04:${ROCM_VERSION}" in body
         assert "bitsandbytes>=0.49" not in body
-        assert "bitsandbytes>=0.50.0" in body
+        assert "bitsandbytes>=0.50.2" in body
 
     def test_the_workflow_defaults_match_and_its_main_group_is_per_commit(self):
         body = open(_WORKFLOW, encoding = "utf-8").read()

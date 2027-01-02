@@ -23,6 +23,17 @@ def _bf16_weights(monkeypatch):
 
 
 @pytest.fixture(autouse = True)
+def _no_segmenter_timer_outlives_its_test():
+    """A park timer left here runs gc.collect() minutes later, inside another test that measures time."""
+    yield
+    for timer in threading.enumerate():
+        if isinstance(timer, threading.Timer) and isinstance(
+            getattr(timer.function, "__self__", None), seg.MaskSegmenter
+        ):
+            timer.cancel()
+
+
+@pytest.fixture(autouse = True)
 def _no_other_gpu_owner(monkeypatch):
     """A CHAT owner left by another test in the xdist worker would force choose_device() to the CPU."""
     from core.inference import gpu_arbiter
@@ -700,6 +711,19 @@ def test_keep_alive_expiry_unloads(tiny_sam3):
     segmenter._timer.cancel()
     segmenter._expire(segmenter._release_epoch)
     assert not segmenter.loaded
+
+
+def test_keep_alive_that_meets_the_idle_step_is_armed_again():
+    segmenter = seg.MaskSegmenter(keep_alive_seconds = 600)
+    with segmenter._run_lock:
+        segmenter._expire(segmenter._release_epoch)
+        timer = segmenter._timer
+        assert timer is not None
+        timer.cancel()
+        segmenter._timer = None
+        segmenter._call_device = "mps"  # a call re-arms it itself
+        segmenter._expire(segmenter._release_epoch)
+    assert segmenter._timer is None
 
 
 def test_release_during_a_call_unloads_when_it_ends(tiny_sam3, monkeypatch):

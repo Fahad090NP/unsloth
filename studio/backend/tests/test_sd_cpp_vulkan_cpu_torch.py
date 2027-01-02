@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import io
+import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,6 +75,7 @@ def _pinned_host(monkeypatch):
     from core.inference import sd_cpp_engine
 
     monkeypatch.setattr(sd_cpp_engine, "_llama_server_binary", lambda: None)
+    monkeypatch.setattr(r, "_LLAMA_VULKAN_PROBE_CACHE", {})
 
 
 @pytest.mark.parametrize(
@@ -371,14 +374,14 @@ def test_selection_installs_the_vulkan_build(monkeypatch):
 
 
 _PINNED_RELEASE_ASSETS = [
-    "sd-master-982-0518b34-u9a9d80d-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-Linux-Ubuntu-22.04-x86_64.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-Linux-Ubuntu-24.04-aarch64.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-win-cpu-arm64.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-win-cpu-x64.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-win-cuda12-x64.zip",
-    "sd-master-982-0518b34-u9a9d80d-bin-win-vulkan-x64.zip",
+    "sd-master-982-0518b34-u948c5de-bin-Linux-Ubuntu-22.04-x86_64-cuda12.zip",
+    "sd-master-982-0518b34-u948c5de-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
+    "sd-master-982-0518b34-u948c5de-bin-Linux-Ubuntu-22.04-x86_64.zip",
+    "sd-master-982-0518b34-u948c5de-bin-Linux-Ubuntu-24.04-aarch64.zip",
+    "sd-master-982-0518b34-u948c5de-bin-win-cpu-arm64.zip",
+    "sd-master-982-0518b34-u948c5de-bin-win-cpu-x64.zip",
+    "sd-master-982-0518b34-u948c5de-bin-win-cuda12-x64.zip",
+    "sd-master-982-0518b34-u948c5de-bin-win-vulkan-x64.zip",
 ]
 
 
@@ -388,9 +391,9 @@ _PINNED_RELEASE_ASSETS = [
         (
             "Linux",
             "x86_64",
-            "sd-master-982-0518b34-u9a9d80d-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
+            "sd-master-982-0518b34-u948c5de-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip",
         ),
-        ("Windows", "AMD64", "sd-master-982-0518b34-u9a9d80d-bin-win-vulkan-x64.zip"),
+        ("Windows", "AMD64", "sd-master-982-0518b34-u948c5de-bin-win-vulkan-x64.zip"),
         ("Linux", "aarch64", None),
         ("Windows", "ARM64", None),
     ],
@@ -664,3 +667,397 @@ def test_an_unreadable_listing_is_not_cached(monkeypatch, tmp_path):
     monkeypatch.setattr(sd_cpp_backend, "_sd_cpp_probe_output", lambda *_a: answers.pop(0))
     assert sd_cpp_backend.sd_cpp_device_name_for_ordinal(str(binary), 0) is None
     assert sd_cpp_backend.sd_cpp_device_name_for_ordinal(str(binary), 0) == "ROCm0"
+
+
+def _probed_image_gguf_vulkan(monkeypatch, backend):
+    import ast
+
+    from core.inference import diffusion_device
+
+    monkeypatch.setattr(
+        diffusion_device,
+        "resolve_diffusion_device_target",
+        lambda: SimpleNamespace(backend = backend),
+    )
+    src = (_STUDIO / "backend" / "main.py").read_text(encoding = "utf-8")
+    node = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_probe_image_gguf_vulkan"
+    )
+    namespace: dict = {}
+    exec(ast.get_source_segment(src, node), namespace)  # noqa: S102
+    assert '"image_gguf_vulkan": _image_gguf_vulkan is True,' in src
+    return namespace["_probe_image_gguf_vulkan"]()
+
+
+@pytest.mark.parametrize(
+    "devices,backend,expected",
+    [
+        ((_VEGA,), "cpu", True),
+        ((_ARC_LINUX,), "cpu", True),
+        ((_UHD_LINUX,), "cpu", False),
+        ((), "cpu", False),
+        ((_VEGA, _RTX), "cpu", False),
+        ((_VEGA,), "rocm", False),
+        ((), "mps", False),
+    ],
+)
+def test_the_page_learns_that_pictures_run_through_vulkan(monkeypatch, devices, backend, expected):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host(*devices))
+    assert _probed_image_gguf_vulkan(monkeypatch, backend) is expected
+
+
+def test_a_vulkan_build_that_failed_here_is_a_processor_pc_for_the_page(monkeypatch):
+    monkeypatch.setattr(sd_cpp_backend, "accelerator_runtime_failed", lambda *_a, **_k: True)
+    assert _probed_image_gguf_vulkan(monkeypatch, "cpu") is False
+
+
+def test_a_slow_vulkan_probe_never_holds_up_a_status_poll():
+    import ast
+    import threading
+    import time
+
+    src = (_STUDIO / "backend" / "main.py").read_text(encoding = "utf-8")
+    node = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_refresh_image_gguf_vulkan"
+    )
+    clock = [1000.0]
+    release = threading.Event()
+    probes = []
+
+    def slow_probe():
+        probes.append(threading.current_thread())
+        release.wait(30)
+        return False
+
+    namespace = {
+        "Optional": object,
+        "threading": threading,
+        "time": SimpleNamespace(monotonic = lambda: clock[0]),
+        "_IMAGE_GGUF_VULKAN_REPROBE_S": 60.0,
+        "_image_gguf_vulkan": None,
+        "_image_gguf_vulkan_probed_at": None,
+        "_probe_image_gguf_vulkan": lambda: True,
+    }
+    exec(ast.get_source_segment(src, node), namespace)  # noqa: S102
+    refresh = namespace["_refresh_image_gguf_vulkan"]
+    refresh()
+    assert namespace["_image_gguf_vulkan"] is True
+
+    namespace["_probe_image_gguf_vulkan"] = slow_probe
+    clock[0] += 59
+    refresh()
+    assert probes == []
+    clock[0] += 1
+    started = time.perf_counter()
+    refresh()
+    assert time.perf_counter() - started < 5
+    assert namespace["_image_gguf_vulkan"] is True
+    release.set()
+    for thread in probes:
+        thread.join(10)
+    assert namespace["_image_gguf_vulkan"] is False
+
+
+_VENUS_ROW = {
+    "index": 0,
+    "free_mib": 4096,
+    "total_mib": 4096,
+    "is_igpu": False,
+    "type_known": True,
+    "name": "Virtio-GPU Venus (AMD Radeon Pro WX 5100 (RADV POLARIS10))",
+}
+
+
+def _stub_llama_vulkan(
+    monkeypatch,
+    rows,
+    *,
+    marker = None,
+    binary = "/opt/llama/llama-server",
+):
+    from core.inference import sd_cpp_engine
+    from core.inference.llama_cpp import LlamaCppBackend
+    from utils import llama_cpp_freshness
+
+    monkeypatch.setattr(sd_cpp_engine, "_llama_server_binary", lambda: binary)
+    monkeypatch.setattr(
+        llama_cpp_freshness, "read_install_marker", lambda _b: dict(marker) if marker else None
+    )
+    monkeypatch.setattr(
+        LlamaCppBackend, "_run_vulkan_probe", staticmethod(lambda _b = None: list(rows))
+    )
+
+
+@pytest.mark.parametrize(
+    "env,marker,expected",
+    [
+        ({}, {"backend_request": "vulkan"}, "vulkan"),
+        ({}, {"backend_request": "auto"}, "vulkan"),
+        ({"UNSLOTH_LLAMA_CPP_BACKEND": "vulkan"}, None, "vulkan"),
+        ({"UNSLOTH_FORCE_VULKAN": "1"}, None, "vulkan"),
+        ({"UNSLOTH_LLAMA_CPP_BACKEND": "cpu"}, {"backend_request": "vulkan"}, "auto"),
+        ({"UNSLOTH_LLAMA_CPP_BACKEND": "rocm"}, {"backend_request": "vulkan"}, "auto"),
+        ({"UNSLOTH_LLAMA_CPP_BACKEND": "cuda"}, {"backend_request": "vulkan"}, "auto"),
+        ({}, {"backend_request": "cpu"}, "auto"),
+        ({}, {"backend_request": "cpu", "backend_request_unsatisfied": True}, "auto"),
+        ({}, {"backend_request": "rocm", "backend_request_unsatisfied": True}, "auto"),
+        ({}, {"backend_request": "vulkan", "backend_request_unsatisfied": True}, "auto"),
+        ({}, {"backend_request": "vulkan", "backend": "cpu"}, "auto"),
+        (
+            {},
+            {
+                "backend_request": "rocm",
+                "backend_request_unsatisfied": True,
+                "backend": "vulkan",
+            },
+            "vulkan",
+        ),
+    ],
+)
+def test_virtualized_vulkan_gpu_routes_without_sysfs_pci_cards(monkeypatch, env, marker, expected):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    monkeypatch.setattr(r, "_hardware_vulkan_driver", lambda vendors: False)
+    _stub_llama_vulkan(monkeypatch, [_VENUS_ROW], marker = marker)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert r.image_install_accelerator("cpu") == expected
+
+
+@pytest.mark.parametrize(
+    "env,nvidia_present,loader_loads",
+    [
+        ({"UNSLOTH_DIFFUSION_SD_CPP_VULKAN_FALLBACK": "0"}, False, True),
+        ({"GGML_VK_VISIBLE_DEVICES": ""}, False, True),
+        ({"GGML_VK_VISIBLE_DEVICES": "-1"}, False, True),
+        ({"GGML_VK_VISIBLE_DEVICES": "abc"}, False, True),
+        ({"CUDA_VISIBLE_DEVICES": "0"}, False, True),
+        ({"ROCR_VISIBLE_DEVICES": "0"}, False, True),
+        ({"HIP_VISIBLE_DEVICES": "0"}, False, True),
+        ({"ZE_AFFINITY_MASK": "0"}, False, True),
+        ({}, True, True),
+        ({}, False, False),
+    ],
+)
+def test_virtualized_vulkan_gpu_respects_masks_loader_and_nvidia_guards(
+    monkeypatch, env, nvidia_present, loader_loads
+):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    monkeypatch.setattr(r, "_nvidia_adapter_present", lambda: nvidia_present)
+    monkeypatch.setattr(r, "_vulkan_loader_loads", lambda: loader_loads)
+    _stub_llama_vulkan(monkeypatch, [_VENUS_ROW], marker = {"backend_request": "vulkan"})
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert r.image_install_accelerator("cpu") == "auto"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "llvmpipe (LLVM 17.0.6, 256 bits)",
+        "lavapipe (LLVM 17.0.6, 256 bits)",
+        "SwiftShader Device (Subzero)",
+        "Microsoft Basic Render Driver",
+        "",
+        "   ",
+        "Vulkan0",
+        "vulkan1",
+        "Microsoft Direct3D12 (AMD Radeon RX 7900 XTX)",
+    ],
+)
+def test_software_or_unnamed_vulkan_devices_stay_on_cpu_even_when_requested(monkeypatch, name):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    row = {**_VENUS_ROW, "name": name}
+    _stub_llama_vulkan(monkeypatch, [row], marker = {"backend_request": "vulkan"})
+    assert r.image_install_accelerator("cpu") == "auto"
+    monkeypatch.setenv("UNSLOTH_LLAMA_CPP_BACKEND", "vulkan")
+    assert r.image_install_accelerator("cpu") == "auto"
+
+
+@pytest.mark.parametrize("type_known", [False, None, "missing"])
+def test_missing_type_known_fails_closed_unless_vulkan_requested(monkeypatch, type_known):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    row = {k: v for k, v in _VENUS_ROW.items() if k != "type_known"}
+    if type_known != "missing":
+        row["type_known"] = type_known
+    _stub_llama_vulkan(monkeypatch, [row], marker = {"backend_request": "auto"})
+    assert r.image_install_accelerator("cpu") == "auto"
+    _stub_llama_vulkan(monkeypatch, [row], marker = {"backend_request": "vulkan"})
+    assert r.image_install_accelerator("cpu") == "vulkan"
+
+
+@pytest.mark.parametrize(
+    "row_patch,marker,expected",
+    [
+        ({"is_igpu": True, "type_known": True}, {"backend_request": "auto"}, "auto"),
+        ({"is_igpu": True, "type_known": True}, {"backend_request": "vulkan"}, "vulkan"),
+        ({"is_igpu": False, "type_known": False}, {"backend_request": "auto"}, "auto"),
+        ({"is_igpu": False, "type_known": False}, {"backend_request": "vulkan"}, "vulkan"),
+    ],
+)
+def test_llama_vulkan_igpu_or_unknown_type_requires_explicit_vulkan(
+    monkeypatch, row_patch, marker, expected
+):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    _stub_llama_vulkan(monkeypatch, [{**_VENUS_ROW, **row_patch}], marker = marker)
+    assert r.image_install_accelerator("cpu") == expected
+    if expected == "vulkan":
+        _stub_llama_vulkan(
+            monkeypatch, [{**_VENUS_ROW, **row_patch}], marker = {"backend_request": "auto"}
+        )
+        monkeypatch.setenv("UNSLOTH_LLAMA_CPP_BACKEND", "vulkan")
+        assert r.image_install_accelerator("cpu") == "vulkan"
+
+
+@pytest.mark.parametrize(
+    "system,machine,device", [("win32", "AMD64", _IRIS_WINDOWS), ("linux", "x86_64", _UHD_LINUX)]
+)
+@pytest.mark.parametrize(
+    "env,marker,expected",
+    [
+        ({}, {"backend_request": "vulkan"}, "vulkan"),
+        ({}, {"backend_request": "vulkan", "backend": "vulkan"}, "vulkan"),
+        ({}, {"backend_request": "vulkan", "backend": "cpu"}, "auto"),
+        ({}, {"backend_request": "vulkan", "backend_request_unsatisfied": True}, "auto"),
+        ({}, {"backend_request": "auto"}, "auto"),
+        ({"UNSLOTH_LLAMA_CPP_BACKEND": "cpu"}, {"backend_request": "vulkan"}, "auto"),
+        ({"UNSLOTH_LLAMA_CPP_BACKEND": "auto"}, {"backend_request": "vulkan"}, "auto"),
+    ],
+)
+def test_saved_vulkan_setting_opts_in_a_non_arc_intel_gpu(
+    monkeypatch, system, machine, device, env, marker, expected
+):
+    _platform(monkeypatch, system, machine)
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host(device))
+    _stub_llama_vulkan(monkeypatch, [], marker = marker)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert r.image_install_accelerator("cpu") == expected
+
+
+def test_mixed_software_and_venus_selects_vulkan(monkeypatch):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    llvmpipe = {**_VENUS_ROW, "index": 0, "name": "llvmpipe (LLVM 17.0.6, 256 bits)"}
+    venus = {**_VENUS_ROW, "index": 1}
+    _stub_llama_vulkan(monkeypatch, [llvmpipe, venus], marker = {"backend_request": "auto"})
+    assert r.image_install_accelerator("cpu") == "vulkan"
+
+
+def test_llama_vulkan_answers_are_kept_until_something_changes(monkeypatch, tmp_path):
+    from core.inference.llama_cpp import LlamaCppBackend
+    from utils.hardware import gpu_query
+
+    real = tmp_path / "build" / "bin" / "llama-server"
+    real.parent.mkdir(parents = True)
+    real.write_bytes(b"elf")
+    wrapper = tmp_path / "llama-server"
+    wrapper.write_text('#!/bin/sh\nexec "$(dirname "$0")/build/bin/llama-server" "$@"\n')
+    binary = str(wrapper)
+    calls: list = []
+    answers: list = []
+
+    def _probe(path = None):
+        calls.append(path)
+        if answers:
+            raise answers.pop()
+        return [_VENUS_ROW]
+
+    monkeypatch.setattr(LlamaCppBackend, "_run_vulkan_probe", staticmethod(_probe))
+
+    def _probes_for(change):
+        change()
+        before = len(calls)
+        for _ in range(2):
+            devices, answered = r._llama_vulkan_devices(binary)
+            assert answered and devices == ((_VENUS_ROW["name"], False, True),)
+        return len(calls) - before
+
+    assert _probes_for(lambda: None) == 1
+    assert _probes_for(lambda: None) == 0
+    assert _probes_for(lambda: monkeypatch.setenv("GGML_VK_VISIBLE_DEVICES", "0")) == 1
+    assert _probes_for(lambda: real.write_bytes(b"elf-updated")) == 1
+    assert _probes_for(lambda: gpu_query.invalidate_static("test hotplug")) == 1
+    real.write_bytes(b"elf-updated-again")
+    answers.append(RuntimeError("probe boom"))
+    assert r._llama_vulkan_devices(binary) == ((), False)
+    assert _probes_for(lambda: None) == 1
+
+
+@pytest.fixture
+def venus_host(monkeypatch, tmp_path):
+    from core.inference import llama_cpp, sd_cpp_backend, sd_cpp_engine
+    from utils import llama_cpp_freshness
+
+    binary = tmp_path / "llama" / "llama-server"
+    binary.parent.mkdir()
+    binary.write_bytes(b"elf")
+    name = "ggml-vulkan.dll" if sys.platform == "win32" else "libggml-vulkan.so"
+    (binary.parent / name).write_bytes(b"vk")
+    sd_root = tmp_path / "sd"
+    sd_root.mkdir()
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    monkeypatch.setattr(sd_cpp_engine, "_llama_server_binary", lambda: str(binary))
+    monkeypatch.setattr(llama_cpp_freshness, "read_install_marker", lambda _b: None)
+    monkeypatch.setattr(sd_cpp_backend, "managed_install_root", lambda: sd_root)
+    answer = {"stdout": "0\t4096\t0\t4096\tVirtio-GPU Venus (AMD Radeon)\t1\t\n"}
+    calls = []
+
+    def _run(cmd, **_kw):
+        if not any("_vulkan_probe.py" in str(part) for part in cmd):
+            raise FileNotFoundError(cmd[0])
+        calls.append(cmd)
+        if answer.get("hang"):
+            raise subprocess.TimeoutExpired(cmd, 15)
+        code = answer.get("code", 0)
+        return subprocess.CompletedProcess(cmd, code, "" if code else answer["stdout"], "")
+
+    monkeypatch.setattr(llama_cpp.subprocess, "run", _run)
+
+    def _sd_build(accelerator):
+        record = sd_cpp_backend._installer_module().INSTALL_RECORD
+        (sd_root / record).write_text(json.dumps({"accelerator": accelerator}))
+
+    return SimpleNamespace(answer = answer, calls = calls, sd_build = _sd_build)
+
+
+_CRASH = 3221225477 if sys.platform == "win32" else -11
+
+
+@pytest.mark.parametrize("failure", [{"hang": True}, {"code": _CRASH}])
+def test_a_silent_driver_never_swaps_the_vulkan_build_for_the_processor_one(venus_host, failure):
+    venus_host.sd_build("vulkan")
+    venus_host.answer.update(failure)
+    for _ in range(3):
+        assert r.image_install_accelerator("cpu") == "vulkan"
+    assert len(venus_host.calls) == 1
+
+
+@pytest.mark.parametrize("failure", [{"hang": True}, {"code": _CRASH}])
+def test_a_silent_driver_does_not_start_a_vulkan_install(venus_host, failure):
+    venus_host.sd_build("cpu")
+    venus_host.answer.update(failure)
+    assert r.image_install_accelerator("cpu") == "auto"
+
+
+def test_the_last_answer_holds_while_the_driver_is_silent(monkeypatch, venus_host):
+    monkeypatch.setattr(r, "_LLAMA_VULKAN_PROBE_TTL_S", 0.0)
+    assert r.image_install_accelerator("cpu") == "vulkan"
+    venus_host.answer["hang"] = True
+    for _ in range(2):
+        assert r.image_install_accelerator("cpu") == "vulkan"
+    assert len(venus_host.calls) == 3
+
+
+def test_a_driver_that_answers_no_card_still_means_the_processor_build(venus_host):
+    venus_host.sd_build("vulkan")
+    venus_host.answer["stdout"] = ""
+    assert r.image_install_accelerator("cpu") == "auto"
+
+
+def test_the_page_learns_that_venus_pictures_run_through_vulkan(monkeypatch):
+    monkeypatch.setattr(r, "_physical_inventory", lambda: _host())
+    _stub_llama_vulkan(monkeypatch, [_VENUS_ROW], marker = {"backend_request": "vulkan"})
+    assert _probed_image_gguf_vulkan(monkeypatch, "cpu") is True

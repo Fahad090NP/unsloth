@@ -83,7 +83,7 @@ def _start_limit_locked() -> bool:
 
 @contextmanager
 def hold_full_gc() -> Iterator[None]:
-    """No automatic full GC in the block or until the idle collection (HOLD_LIMIT_S at most); holders are counted."""
+    """No automatic full GC in the block or until the idle collection (HOLD_LIMIT_S at most)."""
     import gc
 
     with _LOCK:
@@ -105,7 +105,7 @@ def hold_full_gc() -> Iterator[None]:
                     _give_threshold_back_locked()
                 else:
                     _STATE[0] = True
-        schedule_settle()  # a client that polls nothing sends no request that would
+        schedule_settle()
 
 
 def quiet_load_request(begin: Callable) -> Callable:
@@ -153,6 +153,14 @@ def register_busy(check: Callable[[], bool]) -> None:
     ref = weakref.WeakMethod(check) if hasattr(check, "__self__") else (lambda: check)
     with _LOCK:
         _BUSY.append(ref)
+
+
+def render_locks() -> list:
+    """The render lock of every registered backend; on a Mac their background copies take it too."""
+    owners = [getattr(ref(), "__self__", None) for ref in list(_BUSY)]
+    return [
+        lock for lock in (getattr(o, "_generate_lock", None) for o in owners) if lock is not None
+    ]
 
 
 def _busy() -> bool:
